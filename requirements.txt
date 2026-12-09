@@ -1,0 +1,4 @@
+pandas>=2.0
+pyarrow>=12
+boto3
+psycopg2-binary

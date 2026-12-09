@@ -1,0 +1,15 @@
+input_data/
+reference_files/
+output_data/
+logs/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/
+output/
