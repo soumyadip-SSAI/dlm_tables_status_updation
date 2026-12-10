@@ -62,7 +62,8 @@ def test_run_closes_matched_references_and_their_cases(setup, caplog):
     assert new["defect_case_id"].tolist() == ["case-1", "case-2"]                  # the cases closed in this run
     assert new["from_status"].tolist() == ["WORK_DONE", ""]                       # latest event; case-2 has none
     assert new["to_status"].tolist() == ["CLOSED", "CLOSED"]
-    assert (new[["id", "action_code", "action_at"]] == "").all().all()            # every other column empty
+    assert new["action_code"].tolist() == ["SYSTEM_CLOSE", "SYSTEM_CLOSE"]
+    assert (new[["id", "action_at"]] == "").all().all()                          # every other column empty
     assert "1 closed case(s) have no event" in caplog.text
     refs = pd.read_csv(setup / "out/udm_defect_reference.csv", dtype=str, keep_default_na=False)
     # ref-a (roughness R-1 in N/1), ref-b (pothole 7), ref-c already CLOSED; ref-d (other survey's silver), ref-e

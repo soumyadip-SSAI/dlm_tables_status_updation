@@ -67,7 +67,7 @@ def files(tmp_path, monkeypatch):
     ref.assign(defect_status=["CLOSED", "CLOSED", "IN_PROGRESS"]).to_csv(out / "udm_defect_reference.csv", index=False)
     case.assign(current_status=["CLOSED", "CLOSED", "DEFECT_ASSIGNED"]).to_csv(out / "dlm_defect_case.csv", index=False)
     added = pd.DataFrame({"id": ["", ""], "defect_case_id": [C1, C2], "from_status": ["DEFECT_ASSIGNED", ""],
-                          "to_status": ["CLOSED", "CLOSED"], "action_code": ["", ""]})
+                          "to_status": ["CLOSED", "CLOSED"], "action_code": ["SYSTEM_CLOSE", ""]})   # C2: older output
     pd.concat([event, added]).to_csv(out / "dlm_status_event.csv", index=False)
     return tmp_path
 
@@ -90,8 +90,8 @@ def test_plan_finds_only_the_changes(files):
     assert rows["udm_defect_reference"]["id"].tolist() == [R1, R2]
     assert rows["dlm_defect_case"]["id"].tolist() == [C1, C2]
     assert rows["dlm_status_event"].to_dict("records") == [
-        {"defect_case_id": C1, "from_status": "DEFECT_ASSIGNED", "to_status": "CLOSED"},
-        {"defect_case_id": C2, "from_status": None, "to_status": "CLOSED"}]
+        {"defect_case_id": C1, "from_status": "DEFECT_ASSIGNED", "to_status": "CLOSED", "action_code": "SYSTEM_CLOSE"},
+        {"defect_case_id": C2, "from_status": None, "to_status": "CLOSED", "action_code": "SYSTEM_CLOSE"}]
 
 
 def test_dry_run_rolls_back(files, conn):
@@ -106,7 +106,8 @@ def test_push_updates_and_inserts_once(files, conn):
     refs, cases, events = state(conn)
     assert refs == [("CLOSED", True), ("CLOSED", True), ("IN_PROGRESS", False)]     # updated_at only on changed rows
     assert cases == ["CLOSED", "CLOSED", "DEFECT_ASSIGNED"]
-    assert events == [(C1, "DEFECT_ASSIGNED", "CLOSED", None, False), (C2, None, "CLOSED", None, False)]
+    assert events == [(C1, "DEFECT_ASSIGNED", "CLOSED", "SYSTEM_CLOSE", False),
+                      (C2, None, "CLOSED", "SYSTEM_CLOSE", False)]
     # pushed again: nothing new (rows already CLOSED, cases already have a CLOSED event)
     reports = push.push(conn, "public", push.plan(), dry_run=False)
     assert [r.get("updated", r.get("inserted")) for r in reports] == [0, 0, 0]

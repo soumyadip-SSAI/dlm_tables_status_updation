@@ -8,7 +8,7 @@ Sets the status of the defects of the listed surveys to `CLOSED`:
    gets `current_status` = `CLOSED`.
 3. **`dlm_defect_case` → `dlm_status_event`:** for every case set to `CLOSED`, one row is added with the same
    `defect_case_id` (= `dlm_defect_case.id`), `from_status` = the `to_status` of the case's latest event (latest
-   `action_at`), `to_status` = `CLOSED`, and every other column empty (including `id`). Cases that were already
+   `action_at`), `to_status` = `CLOSED`, `action_code` = `SYSTEM_CLOSE`, and every other column empty (including `id`). Cases that were already
    `CLOSED` get no new row, so running a survey again adds nothing.
 4. **Saved** whole, with the same file names, to `OUTPUT_DIR` = `s3://dhms-new-stgae/DHMS/DIC/PROD/Raw/status_changed/`.
 5. **DB push** (`dlm-push`): UPDATE `udm_defect_reference` / `dlm_defect_case`, INSERT `dlm_status_event` (below).
@@ -85,7 +85,7 @@ only that is sent.
 |---|---|---|---|
 | `udm_defect_reference` | UPDATE, matched on `id` | `CLOSED` in the output, not `CLOSED` in the DB export | `defect_status` = `CLOSED`, `updated_at` = now() |
 | `dlm_defect_case` | UPDATE, matched on `id` | the same | `current_status` = `CLOSED`, `updated_at` = now() |
-| `dlm_status_event` | INSERT | the rows `dlm-status` added (empty `id`, `to_status` `CLOSED`) | `defect_case_id`, `from_status`, `to_status`; every other column: DB default, else NULL |
+| `dlm_status_event` | INSERT | the rows `dlm-status` added (empty `id`, `to_status` `CLOSED`) | `defect_case_id`, `from_status`, `to_status`, `action_code` (`SYSTEM_CLOSE`); every other column: DB default, else NULL |
 
 - **One transaction:** every statement runs in one transaction. The dry run ends with ROLLBACK, the push with
   COMMIT, so the dry run also checks the DB types, constraints and foreign keys. Any error: nothing is written.

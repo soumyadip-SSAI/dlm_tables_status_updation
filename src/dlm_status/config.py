@@ -78,6 +78,8 @@ REQUIRED_COLUMNS = {
 REFERENCE_STATUS = "defect_status"          # udm_defect_reference column set to CLOSED
 CASE_STATUS = "current_status"              # dlm_defect_case column set to CLOSED
 CLOSED = "CLOSED"
+ACTION_CODE = "action_code"                 # dlm_status_event column of the added rows ...
+CLOSE_ACTION_CODE = "SYSTEM_CLOSE"          # ... and its value
 
 # --- Silver tables -> udm_defect_reference ---
 # silver table: (udm_defect_reference.defect_collection values, silver column matched to udm_defect_reference.defect_id)

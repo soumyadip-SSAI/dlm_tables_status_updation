@@ -1,6 +1,7 @@
 """Setting a status column to CLOSED on the selected rows, and the list of the rows that changed."""
 import pandas as pd
 
+from dlm_status import config
 from dlm_status.matching import match_key
 
 
@@ -23,10 +24,11 @@ def cases_of(cases, reference_ids):
     return match_key(cases["defect_reference_id"]).isin(wanted).fillna(False).astype(bool)
 
 
-def closing_events(events, case_ids, closed, order_column="action_at"):
+def closing_events(events, case_ids, closed, order_column="action_at", action_code=None):
     """One new dlm_status_event row per case (dlm_defect_case.id = defect_case_id): from_status = to_status of the
-    case's latest event (latest action_at; file order when equal or empty), to_status = closed, every other column
-    empty. Returns (new rows, case ids without any event: their from_status stays empty)."""
+    case's latest event (latest action_at; file order when equal or empty), to_status = closed, action_code =
+    action_code (when given; the column is added when the table has none), every other column empty.
+    Returns (new rows, case ids without any event: their from_status stays empty)."""
     case_ids = list(dict.fromkeys(case_ids))
     keys = match_key(events["defect_case_id"])
     own = events.assign(_key=keys)[keys.isin(set(match_key(pd.Series(case_ids, dtype="string")).dropna()))]
@@ -39,5 +41,7 @@ def closing_events(events, case_ids, closed, order_column="action_at"):
     new["defect_case_id"] = case_ids
     new["from_status"] = [latest.get(k) if pd.notna(k) else None for k in case_keys]
     new["to_status"] = closed
+    if action_code is not None:
+        new[config.ACTION_CODE] = action_code
     without = [c for c, k in zip(case_ids, case_keys) if k not in latest.index]
     return new, without

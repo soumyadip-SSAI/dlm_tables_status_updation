@@ -7,8 +7,8 @@
   3. udm_defect_reference: defect_status = 'CLOSED' on every matched row (rows already CLOSED are left as they are).
   4. dlm_defect_case: current_status = 'CLOSED' on every case whose defect_reference_id is a matched reference.
   5. dlm_status_event: one row added per case set to CLOSED in step 4 (dlm_defect_case.id = defect_case_id):
-     from_status = to_status of the case's latest event, to_status = 'CLOSED', every other column empty
-     (update.closing_events). Cases that were already CLOSED get no new row.
+     from_status = to_status of the case's latest event, to_status = 'CLOSED', action_code = 'SYSTEM_CLOSE', every
+     other column empty (update.closing_events). Cases that were already CLOSED get no new row.
   6. The three tables saved whole, with the same file names, to OUTPUT_DIR (not in a dry run). The changed / added rows
      and the match report are saved to the run's log folder (also in a dry run).
 """
@@ -103,7 +103,8 @@ def run(surveys, run_folder, dry_run=False, fresh=False):
                  case_changes[f"old_{config.CASE_STATUS}"].fillna("(empty)").value_counts().to_string())
 
     # 5. dlm_status_event: a CLOSED event per case closed in step 4
-    added, without = closing_events(events, case_changes["id"].tolist(), config.CLOSED)
+    added, without = closing_events(events, case_changes["id"].tolist(), config.CLOSED,
+                                    action_code=config.CLOSE_ACTION_CODE)
     events_out = pd.concat([events, added], ignore_index=True)
     log.info("%s: %s row(s) added (to_status %s), from_status:\n%s", config.EVENT_TABLE, f"{len(added):,}",
              config.CLOSED, added["from_status"].fillna("(empty)").value_counts().to_string() if len(added) else "-")

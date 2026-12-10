@@ -10,7 +10,7 @@ changed; nothing else is sent):
                         output and not CLOSED in the DB export, matched on id; only when the DB value differs
   dlm_defect_case       UPDATE current_status = 'CLOSED' (+ updated_at = now()), the same way
   dlm_status_event      INSERT the rows dlm-status added (empty id, to_status CLOSED): defect_case_id, from_status,
-                        to_status; every other column takes the DB default, else NULL. id: the DB default, or a new
+                        to_status, action_code ('SYSTEM_CLOSE'); every other column takes the DB default, else NULL. id: the DB default, or a new
                         uuid4 when the column has none. A case that already has a CLOSED event in the DB (e.g. a
                         second push) gets no new row.
 
@@ -36,7 +36,7 @@ from dlm_status.io import find_table, read_table
 log = logging.getLogger("dlm_status.push")
 
 UPDATES = [(config.REFERENCE_TABLE, config.REFERENCE_STATUS), (config.CASE_TABLE, config.CASE_STATUS)]
-EVENT_COLUMNS = ["defect_case_id", "from_status", "to_status"]
+EVENT_COLUMNS = ["defect_case_id", "from_status", "to_status", config.ACTION_CODE]
 TOUCHED = "updated_at"
 
 
@@ -71,9 +71,17 @@ def status_changes(output, export, column):
 
 
 def new_events(events):
-    """The rows dlm-status added: empty id, to_status CLOSED. Empty values -> NULL."""
+    """The rows dlm-status added: empty id, to_status CLOSED. Empty values -> NULL; an empty action_code (output saved
+    before action_code was written) -> SYSTEM_CLOSE."""
     new = events[_text(events["id"]).fillna("").eq("") & _closed(events["to_status"])]
+    if config.ACTION_CODE not in new.columns:
+        new = new.assign(**{config.ACTION_CODE: ""})
     out = new[EVENT_COLUMNS].astype("string").apply(lambda s: s.str.strip()).replace("", pd.NA)
+    missing = out[config.ACTION_CODE].isna()
+    if missing.any():
+        out.loc[missing, config.ACTION_CODE] = config.CLOSE_ACTION_CODE
+        log.info("%s: %s new row(s) without %s in the output -> %s", config.EVENT_TABLE, int(missing.sum()),
+                 config.ACTION_CODE, config.CLOSE_ACTION_CODE)
     if out["defect_case_id"].isna().any():
         raise ValueError(f"{int(out['defect_case_id'].isna().sum())} new event row(s) have no defect_case_id")
     return out.astype(object).where(out.notna(), None).reset_index(drop=True)
