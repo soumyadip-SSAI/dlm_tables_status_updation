@@ -1,4 +1,6 @@
-"""The whole run on local files: silver keys -> udm_defect_reference (CLOSED) -> dlm_defect_case (CLOSED)."""
+"""The whole run on local files: silver keys -> udm_defect_reference (CLOSED) -> dlm_defect_case (CLOSED); only the
+changed rows (and the dlm_status_event rows to insert) are saved."""
+import logging
 from pathlib import Path
 
 import pandas as pd
@@ -6,6 +8,7 @@ import pytest
 
 from dlm_status import config, pipeline
 from dlm_status.cli import main
+from dlm_status.io import read_columns
 from dlm_status.matching import match_key, match_references
 from dlm_status.surveys import read_surveys, survey_folder
 
@@ -54,48 +57,68 @@ def setup(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_run_closes_matched_references_and_their_cases(setup, caplog):
-    summary = pipeline.run([SURVEY], setup / "logs")
-    events = pd.read_csv(setup / "out/dlm_status_event.csv", dtype=str, keep_default_na=False)
-    assert len(events) == 5 and events.iloc[:3]["id"].tolist() == ["e1", "e2", "e3"]   # existing rows kept
-    new = events.iloc[3:]
-    assert new["defect_case_id"].tolist() == ["case-1", "case-2"]                  # the cases closed in this run
-    assert new["from_status"].tolist() == ["WORK_DONE", ""]                       # latest event; case-2 has none
-    assert new["to_status"].tolist() == ["CLOSED", "CLOSED"]
-    assert new["action_code"].tolist() == ["SYSTEM_CLOSE", "SYSTEM_CLOSE"]
-    assert (new[["id", "action_at"]] == "").all().all()                          # every other column empty
-    assert "1 closed case(s) have no event" in caplog.text
-    refs = pd.read_csv(setup / "out/udm_defect_reference.csv", dtype=str, keep_default_na=False)
-    # ref-a (roughness R-1 in N/1), ref-b (pothole 7), ref-c already CLOSED; ref-d (other survey's silver), ref-e
+def read(path):
+    return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+
+def test_run_saves_only_the_changes(setup, caplog):
+    caplog.set_level(logging.INFO)
+    summary = pipeline.run([SURVEY], setup / "logs" / "run_2026-12-11_100000")
+    out = setup / "out" / "run_2026-12-11_100000"                                  # one folder per run
+    # ref-a (roughness R-1 in N/1), ref-b (pothole 7); ref-c already CLOSED; ref-d (other survey's silver), ref-e
     # (rutting collection), ref-f (other UPC) untouched
-    assert refs["defect_status"].tolist() == ["CLOSED", "CLOSED", "CLOSED", "OPEN", "OPEN", "OPEN"]
-    assert refs["other"].tolist() == ["", "x", "", "", "", ""]                      # other columns as read
-    cases = pd.read_parquet(setup / "out/dlm_defect_case.parquet")                  # same name and format
-    assert cases["current_status"].tolist() == ["CLOSED", "CLOSED", "OPEN", "CLOSED"]
+    refs = read(out / "udm_defect_reference.csv")
+    assert refs.columns.tolist() == ["id", "defect_status", "old_defect_status", "defect_collection", "defect_id",
+                                     "upc"]
+    assert refs["id"].tolist() == ["ref-a", "ref-b"] and set(refs["defect_status"]) == {"CLOSED"}
+    assert refs["old_defect_status"].tolist() == ["OPEN", "OPEN"]
+    cases = read(out / "dlm_defect_case.csv")
+    assert cases.columns.tolist() == ["id", "current_status", "old_current_status", "defect_reference_id"]
+    assert cases["id"].tolist() == ["case-1", "case-2"] and set(cases["current_status"]) == {"CLOSED"}
+    assert cases["old_current_status"].tolist() == ["OPEN", "IN_PROGRESS"]
+    # rows to insert: from_status = latest event (action_at) of the case; case-2 has no event
+    assert read(out / "dlm_status_event.csv").to_dict("records") == [
+        {"defect_case_id": "case-1", "from_status": "WORK_DONE", "to_status": "CLOSED", "action_code": "SYSTEM_CLOSE"},
+        {"defect_case_id": "case-2", "from_status": "", "to_status": "CLOSED", "action_code": "SYSTEM_CLOSE"}]
+    assert "1 closed case(s) have no event" in caplog.text
+    # only the needed columns are read from the DB export ('other', from_status, ... are not)
+    assert "(columns id, defect_collection, defect_id, defect_status, upc)" in caplog.text
+    assert "(columns defect_case_id, to_status, action_at)" in caplog.text
     assert summary == {"references_matched": 3, "references_changed": 2, "cases_matched": 3, "cases_changed": 2,
                        "events_added": 2,
-                       "saved": [setup / "out/udm_defect_reference.csv", setup / "out/dlm_defect_case.parquet",
-                                 setup / "out/dlm_status_event.csv"]}
-    changes = pd.read_csv(setup / "logs/dlm_defect_case_changes.csv")
-    assert changes["old_current_status"].tolist() == ["OPEN", "IN_PROGRESS"]
-    report = pd.read_csv(setup / "logs/match_report.csv")
+                       "saved": [out / "udm_defect_reference.csv", out / "dlm_defect_case.csv",
+                                 out / "dlm_status_event.csv"]}
+    logs = setup / "logs" / "run_2026-12-11_100000"
+    assert read(logs / "dlm_defect_case_changes.csv")["old_current_status"].tolist() == ["OPEN", "IN_PROGRESS"]
+    assert len(read(logs / "dlm_status_event_added.csv")) == 2
+    report = pd.read_csv(logs / "match_report.csv")
     assert report.set_index("table").loc["master_roughness_parent", "keys_matched"] == 1
     assert not report.set_index("table").loc["master_ravelling", "file"]            # no file: reported
 
 
-def test_dry_run_writes_nothing_and_next_run_builds_on_the_output(setup, monkeypatch):
-    pipeline.run([SURVEY], setup / "logs", dry_run=True)
+def test_dry_run_writes_nothing_and_every_run_starts_from_the_export(setup):
+    pipeline.run([SURVEY], setup / "logs" / "dry-run_1", dry_run=True)
     assert not (setup / "out").exists()
-    pipeline.run([SURVEY], setup / "logs")
+    pipeline.run([SURVEY], setup / "logs" / "run_1")
     other = {"Zone": "B", "Phase": "1", "Cycle": "1", "UPC": "N/2"}
-    pipeline.run([other], setup / "logs2")                    # reads the first run's output: both add up
-    refs = pd.read_csv(setup / "out/udm_defect_reference.csv", dtype=str, keep_default_na=False)
-    assert refs["defect_status"].tolist() == ["CLOSED", "CLOSED", "CLOSED", "CLOSED", "OPEN", "OPEN"]
-    pipeline.run([SURVEY], setup / "logs4")                   # same survey again: nothing new, no second event
-    assert len(pd.read_csv(setup / "out/dlm_status_event.csv")) == 5
-    pipeline.run([other], setup / "logs3", fresh=True)        # --fresh: from the DB export again
-    refs = pd.read_csv(setup / "out/udm_defect_reference.csv", dtype=str, keep_default_na=False)
-    assert refs["defect_status"].tolist() == ["OPEN", "OPEN", "CLOSED", "CLOSED", "OPEN", "OPEN"]
+    pipeline.run([other], setup / "logs" / "run_2")
+    assert read(setup / "out/run_2/udm_defect_reference.csv")["id"].tolist() == ["ref-d"]   # this run's survey only
+    assert read(setup / "out/run_2/dlm_defect_case.csv").empty                    # ref-d has no case
+    assert read(setup / "out/run_2/dlm_status_event.csv").columns.tolist() == config.EVENT_COLUMNS
+    assert read(setup / "out/run_1/udm_defect_reference.csv")["id"].tolist() == ["ref-a", "ref-b"]   # kept
+
+
+def test_read_columns(tmp_path):
+    path = tmp_path / "t.csv"
+    path.write_bytes(b'\xef\xbb\xbfid,a,b,c\n1,,"x,y",z\n2,"line\nbreak",,\n')    # BOM, quoted comma / newline
+    df = read_columns(path, ["id", "b"], ["c", "missing"])
+    assert df.columns.tolist() == ["id", "b", "c"]
+    assert df.astype(object).values.tolist() == [["1", "x,y", "z"], ["2", "", ""]]   # empty stays ''
+    assert read_columns(path, ["a"])["a"].tolist() == ["", "line\nbreak"]
+    with pytest.raises(ValueError, match="no column.s. missing"):
+        read_columns(path, ["id", "missing"])
+    pd.DataFrame({"id": [1, 2], "a": ["p", None]}).to_parquet(tmp_path / "t.parquet")
+    assert read_columns(tmp_path / "t.parquet", ["a"], ["zz"]).columns.tolist() == ["a"]
 
 
 def test_output_folder_must_differ_from_the_db_export(setup, monkeypatch):
@@ -132,7 +155,7 @@ def test_cli_dry_run(setup, monkeypatch, tmp_path):
     monkeypatch.setattr(config, "LOG_DIR", tmp_path / "cli_logs")
     listed = tmp_path / "list.csv"
     listed.write_text("upc,phase,cycle,zone\nN/1,1,1,B\n")
-    main(["--upc-list", str(listed), "--dry-run"])
+    main(["--upc-list", str(listed), "--dry-run", "--fresh"])                # --fresh: accepted, no effect
     [folder] = (tmp_path / "cli_logs").iterdir()
     assert folder.name.startswith("dry-run_") and "DRY RUN" in (folder / "run.log").read_text(encoding="utf-8")
     assert not (setup / "out").exists()

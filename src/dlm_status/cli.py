@@ -1,11 +1,12 @@
 """Command line: `dlm-status` (or `python -m dlm_status`).
 
-    dlm-status --dry-run                 # every survey of upc_to_run.csv: match and report, nothing written
-    dlm-status                           # match, set CLOSED, save to OUTPUT_DIR
+    dlm-status                           # every survey of upc_to_run.csv: match, set CLOSED, save the changed
+                                         # rows to <OUTPUT_DIR>/run_<YYYY-MM-DD_HHMMSS>/ (read by dlm-push)
+    dlm-status --dry-run                 # match and report, nothing written to OUTPUT_DIR
     dlm-status --upc-list other.csv      # the surveys of another CSV (upc, phase, cycle, zone)
-    dlm-status --fresh                   # start from the DB export, not from the previous run's output
 
-Log: <LOG_DIR>/<run|dry-run>_<YYYY-MM-DD_HHMMSS>/run.log, with the match report and the changed rows next to it.
+Every run reads the DB export (DB_TABLES_DIR, Latest). Log: <LOG_DIR>/<run|dry-run>_<YYYY-MM-DD_HHMMSS>/run.log, with
+the match report and the changed rows next to it.
 Exit code 1 when the run failed.
 """
 import argparse
@@ -37,8 +38,7 @@ def build_parser():
     parser.add_argument("--upc-list", metavar="CSV", help="survey list (default: UPC_LIST_FILE, upc_to_run.csv)")
     parser.add_argument("--dry-run", action="store_true", help="match and report only, nothing written to S3")
     parser.add_argument("--fresh", action="store_true",
-                        help="read udm_defect_reference / dlm_defect_case from the DB export, not from the output "
-                             "folder of a previous run")
+                        help="no effect (kept so older commands still work): every run reads the DB export")
     return parser
 
 
@@ -54,13 +54,13 @@ def main(argv=None):
         surveys = read_surveys(args.upc_list or config.UPC_LIST_FILE)
         log.info("%s survey(s) from %s:\n  %s", len(surveys), args.upc_list or config.UPC_LIST_FILE,
                  "\n  ".join(describe(s) for s in surveys))
-        summary = run(surveys, run_folder, dry_run=args.dry_run, fresh=args.fresh)
+        summary = run(surveys, run_folder, dry_run=args.dry_run)
     except Exception:
         log.exception("FAILED")
         logging.shutdown()
         sys.exit(1)
     log.info("Done: %s reference(s) set to CLOSED (%s matched), %s case(s) set to CLOSED (%s matched), %s CLOSED "
-             "event(s) added%s", summary["references_changed"], summary["references_matched"],
+             "event(s) to insert%s", summary["references_changed"], summary["references_matched"],
              summary["cases_changed"], summary["cases_matched"], summary["events_added"],
              " — DRY RUN, nothing saved" if args.dry_run else "")
     logging.shutdown()

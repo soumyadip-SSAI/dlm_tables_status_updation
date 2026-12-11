@@ -1,5 +1,5 @@
-"""dlm-push on a real (throwaway) Postgres: UPDATE the closed references / cases, INSERT the CLOSED events; the dry run
-rolls everything back. Skipped without pgserver / psycopg2 (pip install pgserver psycopg2-binary)."""
+"""dlm-push on a real (throwaway) Postgres: the change files of a dlm-status run folder -> UPDATE the closed references
+/ cases, INSERT the CLOSED events; the dry run rolls everything back. Skipped without pgserver / psycopg2 (pip install pgserver psycopg2-binary)."""
 import pandas as pd
 import pytest
 
@@ -50,25 +50,30 @@ def conn(db):
     c.close()
 
 
+LATEST, OLDER = "run_2026-12-11_100000", "run_2026-12-11_090000"
+
+
+def write_run(folder, refs, cases, events):
+    folder.mkdir(parents=True)
+    pd.DataFrame({"id": refs, "defect_status": "CLOSED", "old_defect_status": "IN_PROGRESS"}).to_csv(
+        folder / "udm_defect_reference.csv", index=False)
+    pd.DataFrame({"id": cases, "current_status": "CLOSED", "old_current_status": "DEFECT_ASSIGNED"}).to_csv(
+        folder / "dlm_defect_case.csv", index=False)
+    events.to_csv(folder / "dlm_status_event.csv", index=False)
+
+
 @pytest.fixture
 def files(tmp_path, monkeypatch):
-    """DB export + dlm-status output: R1 / R2 and their cases closed, one CLOSED event each (empty id)."""
-    export, out = tmp_path / "export", tmp_path / "out"
-    export.mkdir(), out.mkdir()
-    monkeypatch.setattr(config, "DB_TABLES_DIR", export)
+    """Two dlm-status run folders: the latest closes R1 / R2 and their cases (one CLOSED event each), the older R3."""
+    out = tmp_path / "out"
     monkeypatch.setattr(config, "OUTPUT_DIR", out)
-    ref = pd.DataFrame({"id": [R1, R2, R3], "defect_id": ["a", "b", "c"], "defect_status": ["IN_PROGRESS"] * 3})
-    case = pd.DataFrame({"id": [C1, C2, C3], "defect_reference_id": [R1, R2, R3],
-                         "current_status": ["DEFECT_ASSIGNED"] * 3})
-    event = pd.DataFrame({"id": ["e1", "e2"], "defect_case_id": [C1, C2], "from_status": ["", ""],
-                          "to_status": ["DEFECT_ASSIGNED"] * 2, "action_code": ["ASSIGN"] * 2})
-    ref.to_csv(export / "udm_defect_reference.csv", index=False)
-    case.to_csv(export / "dlm_defect_case.csv", index=False)
-    ref.assign(defect_status=["CLOSED", "CLOSED", "IN_PROGRESS"]).to_csv(out / "udm_defect_reference.csv", index=False)
-    case.assign(current_status=["CLOSED", "CLOSED", "DEFECT_ASSIGNED"]).to_csv(out / "dlm_defect_case.csv", index=False)
-    added = pd.DataFrame({"id": ["", ""], "defect_case_id": [C1, C2], "from_status": ["DEFECT_ASSIGNED", ""],
-                          "to_status": ["CLOSED", "CLOSED"], "action_code": ["SYSTEM_CLOSE", ""]})   # C2: older output
-    pd.concat([event, added]).to_csv(out / "dlm_status_event.csv", index=False)
+    write_run(out / LATEST, [R1, R2], [C1, C2],
+              pd.DataFrame({"defect_case_id": [C1, C2], "from_status": ["DEFECT_ASSIGNED", ""],
+                            "to_status": ["CLOSED", "CLOSED"], "action_code": ["SYSTEM_CLOSE", ""]}))
+    write_run(out / OLDER, [R3], [C3],
+              pd.DataFrame({"defect_case_id": [C3], "from_status": [""], "to_status": ["CLOSED"],
+                            "action_code": ["SYSTEM_CLOSE"]}))
+    (out / "not_a_run").mkdir()
     return tmp_path
 
 
@@ -85,13 +90,29 @@ def state(conn):
     return refs, cases, events
 
 
-def test_plan_finds_only_the_changes(files):
+def test_plan_reads_the_latest_run_folder(files):
     rows = push.plan()
-    assert rows["udm_defect_reference"]["id"].tolist() == [R1, R2]
+    assert rows["udm_defect_reference"].to_dict("records") == [{"id": R1, "defect_status": "CLOSED"},
+                                                               {"id": R2, "defect_status": "CLOSED"}]
     assert rows["dlm_defect_case"]["id"].tolist() == [C1, C2]
     assert rows["dlm_status_event"].to_dict("records") == [
         {"defect_case_id": C1, "from_status": "DEFECT_ASSIGNED", "to_status": "CLOSED", "action_code": "SYSTEM_CLOSE"},
         {"defect_case_id": C2, "from_status": None, "to_status": "CLOSED", "action_code": "SYSTEM_CLOSE"}]
+
+
+def test_plan_of_a_given_run_folder(files):
+    assert push.plan(OLDER)["udm_defect_reference"]["id"].tolist() == [R3]
+    assert push.plan(str(config.OUTPUT_DIR / OLDER))["dlm_defect_case"]["id"].tolist() == [C3]   # full path
+
+
+def test_whole_table_or_no_run_is_refused(files, monkeypatch):
+    path = config.OUTPUT_DIR / LATEST / "dlm_defect_case.csv"
+    pd.DataFrame({"id": [C1, C2], "current_status": ["CLOSED", "DEFECT_ASSIGNED"]}).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="not a change file"):
+        push.plan()
+    monkeypatch.setattr(config, "OUTPUT_DIR", files / "empty")
+    with pytest.raises(FileNotFoundError, match="run dlm-status first"):
+        push.plan()
 
 
 def test_dry_run_rolls_back(files, conn):
@@ -116,9 +137,9 @@ def test_push_updates_and_inserts_once(files, conn):
 
 
 def test_error_writes_nothing(files, conn):
-    out = config.OUTPUT_DIR / "dlm_status_event.csv"
+    out = config.OUTPUT_DIR / LATEST / "dlm_status_event.csv"
     df = pd.read_csv(out, dtype=str, keep_default_na=False)
-    df.loc[3, "defect_case_id"] = "00000000-0000-0000-0000-0000000000ff"          # no such case: foreign key error
+    df.loc[1, "defect_case_id"] = "00000000-0000-0000-0000-0000000000ff"          # no such case: foreign key error
     df.to_csv(out, index=False)
     before = state(conn)
     with pytest.raises(psycopg2.errors.ForeignKeyViolation):

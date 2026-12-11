@@ -1,22 +1,23 @@
-"""Push the status changes of `dlm-status` (the tables in OUTPUT_DIR) into the DB.
+"""Push the status changes of a `dlm-status` run (<OUTPUT_DIR>/run_<YYYY-MM-DD_HHMMSS>/) into the DB.
 
-    dlm-push                     # dry run (default): everything is executed in one transaction, then ROLLED BACK
-    dlm-push --dry-run false     # the same, then COMMITTED
+    dlm-push                             # dry run (default), the latest run folder: executed in one transaction, then
+                                         # ROLLED BACK
+    dlm-push --dry-run false             # the same, then COMMITTED
+    dlm-push --run run_2026-12-11_101500 # a given run folder (name in OUTPUT_DIR, or a full S3 URI / path)
 
-What is pushed (the tables in OUTPUT_DIR are compared with the DB export in DB_TABLES_DIR to find what dlm-status
-changed; nothing else is sent):
+What is pushed (the run folder holds only the changes, so nothing else is read):
 
-  udm_defect_reference  UPDATE defect_status = 'CLOSED' (+ updated_at = now()) on the rows that are CLOSED in the
-                        output and not CLOSED in the DB export, matched on id; only when the DB value differs
-  dlm_defect_case       UPDATE current_status = 'CLOSED' (+ updated_at = now()), the same way
-  dlm_status_event      INSERT the rows dlm-status added (empty id, to_status CLOSED): defect_case_id, from_status,
-                        to_status, action_code ('SYSTEM_CLOSE'); every other column takes the DB default, else NULL. id: the DB default, or a new
-                        uuid4 when the column has none. A case that already has a CLOSED event in the DB (e.g. a
+  udm_defect_reference  udm_defect_reference.csv: UPDATE defect_status = 'CLOSED' (+ updated_at = now()), matched on
+                        id; only where the DB value differs
+  dlm_defect_case       dlm_defect_case.csv: UPDATE current_status = 'CLOSED' (+ updated_at = now()), the same way
+  dlm_status_event      dlm_status_event.csv: INSERT defect_case_id, from_status, to_status, action_code
+                        ('SYSTEM_CLOSE'); every other column takes the DB default, else NULL. id: the DB default, or a
+                        new uuid4 when the column has none. A case that already has a CLOSED event in the DB (e.g. a
                         second push) gets no new row.
 
 The dry run runs exactly the same statements as the push, so it also checks the DB types, constraints and foreign
 keys; it only ends with ROLLBACK instead of COMMIT. Any error stops the push and nothing is written.
-Rows not found in the DB (an id of the output that the DB doesn't have) are reported and skipped.
+Rows not found in the DB (an id of the run that the DB doesn't have) are reported and skipped.
 
 DB credentials: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, DB_SCHEMA (.env, empty in git; filled in on the
 server only). Log and the lists of pushed rows: <LOG_DIR>/push_<dry-run|live>_<YYYY-MM-DD_HHMMSS>/.
@@ -24,30 +25,51 @@ server only). Log and the lists of pushed rows: <LOG_DIR>/push_<dry-run|live>_<Y
 import argparse
 import logging
 import os
+import re
 import sys
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 
-from dlm_status import config
-from dlm_status.io import find_table, read_table
+from dlm_status import config, s3
+from dlm_status.io import find_table, join, read_table, subfolders
 
 log = logging.getLogger("dlm_status.push")
 
 UPDATES = [(config.REFERENCE_TABLE, config.REFERENCE_STATUS), (config.CASE_TABLE, config.CASE_STATUS)]
-EVENT_COLUMNS = ["defect_case_id", "from_status", "to_status", config.ACTION_CODE]
+EVENT_COLUMNS = config.EVENT_COLUMNS
+RUN_FOLDER = re.compile(rf"^{config.RUN_PREFIX}\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}$")
 TOUCHED = "updated_at"
 
 
 # --- files ---------------------------------------------------------------------------------------------------------
 
-def _read(directory, table, label):
-    location = find_table(directory, table)
+def run_location(run=None):
+    """The run folder to push: `run` (a folder name in OUTPUT_DIR, or a full S3 URI / local path), else the latest
+    run_<YYYY-MM-DD_HHMMSS> folder in OUTPUT_DIR."""
+    if run:
+        run = str(run).rstrip("/\\")
+        return run if s3.is_s3_uri(run) or Path(run).is_absolute() else join(config.OUTPUT_DIR, run)
+    try:
+        names = [n for n in subfolders(config.OUTPUT_DIR) if RUN_FOLDER.match(n)]
+    except Exception as e:
+        if s3.is_access_denied(e):
+            raise SystemExit(f"Cannot list {config.OUTPUT_DIR}: give the run folder, dlm-push --run run_<time>") from e
+        raise
+    if not names:
+        raise FileNotFoundError(f"No {config.RUN_PREFIX}<YYYY-MM-DD_HHMMSS> folder in {config.OUTPUT_DIR}: run "
+                                "dlm-status first")
+    return join(config.OUTPUT_DIR, max(names))
+
+
+def _read(folder, table):
+    location = find_table(folder, table)
     if location is None:
-        raise FileNotFoundError(f"No {table}.parquet / .csv in {directory} ({label})")
+        raise FileNotFoundError(f"No {table}.csv in {folder} — not a dlm-status run folder?")
     df = read_table(location)
-    log.info("Read %-22s %9s rows (%s: %s)", table, f"{len(df):,}", label, location)
+    log.info("Read %-22s %9s rows (%s)", table, f"{len(df):,}", location)
     return df
 
 
@@ -59,29 +81,38 @@ def _closed(series):
     return (_text(series).str.upper() == config.CLOSED).fillna(False).astype(bool)
 
 
-def status_changes(output, export, column):
-    """[id, column] of the rows CLOSED in the output and not CLOSED (or missing) in the DB export."""
-    was_closed = set(_text(export.loc[_closed(export[column]), "id"]).dropna())
-    changed = _closed(output[column]) & ~_text(output["id"]).isin(was_closed).fillna(False)
-    rows = pd.DataFrame({"id": _text(output.loc[changed, "id"]), column: config.CLOSED}).dropna(subset=["id"])
+def status_changes(changes, table, column):
+    """[id, column] of a run's change file. Every row must be CLOSED (else it is not a change file of dlm-status)."""
+    for needed in ("id", column):
+        if needed not in changes.columns:
+            raise ValueError(f"{table}: the run file has no {needed} column")
+    not_closed = ~_closed(changes[column])
+    if not_closed.any():
+        raise ValueError(f"{table}: {int(not_closed.sum())} row(s) with {column} other than {config.CLOSED} — this is "
+                         "not a change file of dlm-status (a whole table?)")
+    rows = pd.DataFrame({"id": _text(changes["id"]), column: config.CLOSED}).replace({"id": {"": pd.NA}})
+    rows = rows.dropna(subset=["id"])
     duplicated = rows["id"].duplicated()
     if duplicated.any():
-        raise ValueError(f"{int(duplicated.sum())} id(s) appear twice in the output — check the file")
+        raise ValueError(f"{table}: {int(duplicated.sum())} id(s) appear twice in the run file — check the file")
     return rows.reset_index(drop=True)
 
 
 def new_events(events):
-    """The rows dlm-status added: empty id, to_status CLOSED. Empty values -> NULL; an empty action_code (output saved
-    before action_code was written) -> SYSTEM_CLOSE."""
-    new = events[_text(events["id"]).fillna("").eq("") & _closed(events["to_status"])]
+    """The rows to insert (to_status CLOSED; rows with an id, if any, are existing events and skipped). Empty values ->
+    NULL; an empty action_code -> SYSTEM_CLOSE."""
+    keep = _closed(events["to_status"])
+    if "id" in events.columns:
+        keep &= _text(events["id"]).fillna("").eq("")
+    new = events[keep]
     if config.ACTION_CODE not in new.columns:
         new = new.assign(**{config.ACTION_CODE: ""})
     out = new[EVENT_COLUMNS].astype("string").apply(lambda s: s.str.strip()).replace("", pd.NA)
     missing = out[config.ACTION_CODE].isna()
     if missing.any():
         out.loc[missing, config.ACTION_CODE] = config.CLOSE_ACTION_CODE
-        log.info("%s: %s new row(s) without %s in the output -> %s", config.EVENT_TABLE, int(missing.sum()),
-                 config.ACTION_CODE, config.CLOSE_ACTION_CODE)
+        log.info("%s: %s row(s) without %s -> %s", config.EVENT_TABLE, int(missing.sum()), config.ACTION_CODE,
+                 config.CLOSE_ACTION_CODE)
     if out["defect_case_id"].isna().any():
         raise ValueError(f"{int(out['defect_case_id'].isna().sum())} new event row(s) have no defect_case_id")
     return out.astype(object).where(out.notna(), None).reset_index(drop=True)
@@ -190,18 +221,16 @@ def push_events(cur, schema, rows):
 
 # --- run -------------------------------------------------------------------------------------------------------------
 
-def plan():
-    """What to push, from OUTPUT_DIR (and the DB export): {table: DataFrame}."""
-    log.info("Output (pushed): %s | DB export (to find the changes): %s", config.OUTPUT_DIR, config.DB_TABLES_DIR)
+def plan(run=None):
+    """What to push, from the run folder: {table: DataFrame}."""
+    folder = run_location(run)
+    log.info("Run folder (pushed): %s", folder)
     out = {}
     for table, column in UPDATES:
-        out[table] = status_changes(_read(config.OUTPUT_DIR, table, "output"),
-                                    _read(config.DB_TABLES_DIR, table, "DB export"), column)
-        log.info("%s: %s row(s) closed by dlm-status (CLOSED in the output, not in the DB export)", table,
-                 f"{len(out[table]):,}")
-    out[config.EVENT_TABLE] = new_events(_read(config.OUTPUT_DIR, config.EVENT_TABLE, "output"))
-    log.info("%s: %s new row(s) (empty id, to_status CLOSED)", config.EVENT_TABLE,
-             f"{len(out[config.EVENT_TABLE]):,}")
+        out[table] = status_changes(_read(folder, table), table, column)
+        log.info("%s: %s row(s) closed by dlm-status", table, f"{len(out[table]):,}")
+    out[config.EVENT_TABLE] = new_events(_read(folder, config.EVENT_TABLE))
+    log.info("%s: %s row(s) to insert", config.EVENT_TABLE, f"{len(out[config.EVENT_TABLE]):,}")
     return out
 
 
@@ -241,17 +270,20 @@ def push(conn, schema, rows, dry_run):
 
 def main(argv=None):
     from dlm_status.cli import setup_logging
-    parser = argparse.ArgumentParser(prog="dlm-push", description="Push the dlm-status changes (OUTPUT_DIR) to the "
-                                     "DB: UPDATE udm_defect_reference / dlm_defect_case, INSERT dlm_status_event.")
+    parser = argparse.ArgumentParser(prog="dlm-push", description="Push the changes of a dlm-status run "
+                                     "(<OUTPUT_DIR>/run_<time>/) to the DB: UPDATE udm_defect_reference / "
+                                     "dlm_defect_case, INSERT dlm_status_event.")
     parser.add_argument("--dry-run", choices=["true", "false"], default="true",
                         help="true (default): run everything, then ROLLBACK; false: COMMIT")
+    parser.add_argument("--run", metavar="FOLDER", help="run folder to push: a name in OUTPUT_DIR "
+                        "(run_<YYYY-MM-DD_HHMMSS>) or a full S3 URI / path (default: the latest run folder)")
     args = parser.parse_args(argv)
     dry_run = args.dry_run == "true"
     folder = config.LOG_DIR / f"push_{'dry-run' if dry_run else 'live'}_{datetime.now():%Y-%m-%d_%H%M%S}"
     setup_logging(folder / "push.log")
     log.info("Log file: %s", folder / "push.log")
     try:
-        rows = plan()
+        rows = plan(args.run)
         for table, df in rows.items():
             df.to_csv(folder / f"{table}_{'update' if table != config.EVENT_TABLE else 'insert'}.csv", index=False)
         import psycopg2

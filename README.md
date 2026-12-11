@@ -10,8 +10,11 @@ Sets the status of the defects of the listed surveys to `CLOSED`:
    `defect_case_id` (= `dlm_defect_case.id`), `from_status` = the `to_status` of the case's latest event (latest
    `action_at`), `to_status` = `CLOSED`, `action_code` = `SYSTEM_CLOSE`, and every other column empty (including `id`). Cases that were already
    `CLOSED` get no new row, so running a survey again adds nothing.
-4. **Saved** whole, with the same file names, to `OUTPUT_DIR` = `s3://dhms-new-stgae/DHMS/DIC/PROD/Raw/status_changed/`.
-5. **DB push** (`dlm-push`): UPDATE `udm_defect_reference` / `dlm_defect_case`, INSERT `dlm_status_event` (below).
+4. **Saved, changes only:** `OUTPUT_DIR/run_<YYYY-MM-DD_HHMMSS>/` (`OUTPUT_DIR` =
+   `s3://dhms-new-stgae/DHMS/DIC/PROD/Raw/status_changed/`) gets the changed rows of `udm_defect_reference` and
+   `dlm_defect_case` and the `dlm_status_event` rows to insert, as csv (below). The whole tables are not written.
+5. **DB push** (`dlm-push`): UPDATE `udm_defect_reference` / `dlm_defect_case`, INSERT `dlm_status_event`, from the
+   run folder (below).
 
 ## Matching
 
@@ -34,16 +37,27 @@ Sets the status of the defects of the listed surveys to `CLOSED`:
 
 | | Location (`.env`) |
 |---|---|
-| in: DB tables | `S3_DB_TABLES_DIR` / `udm_defect_reference`, `dlm_defect_case`, `dlm_status_event` (`.parquet` or `.csv`) |
+| in: DB tables | `S3_DB_TABLES_DIR` (`Latest`) / `udm_defect_reference`, `dlm_defect_case`, `dlm_status_event` (`.parquet` or `.csv`): only the columns needed are read |
 | in: silver | `S3_SILVER_INPUT_DIR` / `Zone=B/Phase=1/Cycle=1/UPC=N_01002_01001_GJ/**/<table>.parquet\|.csv` |
-| out | `OUTPUT_DIR` = `s3://dhms-new-stgae/DHMS/DIC/PROD/Raw/status_changed/`: `udm_defect_reference`, `dlm_defect_case`, `dlm_status_event` (same names and formats as the input) |
+| out | `OUTPUT_DIR/run_<YYYY-MM-DD_HHMMSS>/` (`OUTPUT_DIR` = `s3://dhms-new-stgae/DHMS/DIC/PROD/Raw/status_changed/`): `udm_defect_reference.csv`, `dlm_defect_case.csv`, `dlm_status_event.csv` (below); the folder has the name of the run's log folder |
 | logs | `logs/<run\|dry-run>_<YYYY-MM-DD_HHMMSS>/`: `run.log`, `match_report.csv`, `udm_defect_reference_changes.csv`, `dlm_defect_case_changes.csv`, `dlm_status_event_added.csv` |
 
-- **Runs add up:** when the output folder already has a table (any of the three), the next run starts from it, so the surveys of
-  several runs are all closed. `--fresh` starts from the DB export again (the earlier runs' changes are then lost).
+### Files of a run (`OUTPUT_DIR/run_<time>/`)
+
+| File | Rows | Columns |
+|---|---|---|
+| `udm_defect_reference.csv` | the references set to `CLOSED` by this run | `id`, `defect_status` (`CLOSED`), `old_defect_status`, `defect_collection`, `defect_id`, `upc` |
+| `dlm_defect_case.csv` | the cases set to `CLOSED` by this run | `id`, `current_status` (`CLOSED`), `old_current_status`, `defect_reference_id`, `defect_type` |
+| `dlm_status_event.csv` | the rows to insert, one per closed case | `defect_case_id`, `from_status`, `to_status` (`CLOSED`), `action_code` (`SYSTEM_CLOSE`) |
+
+- **Every run starts from the DB export** (`Latest`): runs do not add up, each run folder holds one batch.
+  Rows already `CLOSED` in the export are not in the files. If `Latest` was not refreshed after an earlier push, its
+  rows come again: `dlm-push` then skips them (already `CLOSED`, the case already has a `CLOSED` event).
+- **Fast:** only the columns the run needs are read from the export (csv: with pyarrow, multi-threaded; pandas when
+  pyarrow cannot parse a file) and only the changes are written, so no dry run of `dlm-status` is needed: it never
+  writes to the DB, check its log and files, then push.
 - **The DB export is never overwritten:** the run stops if `OUTPUT_DIR` is the same as `S3_DB_TABLES_DIR`.
-- **Files are written back unchanged** apart from the status cells: `.csv` is read as text (empty cells stay empty),
-  `.parquet` keeps its column types.
+- `--fresh` is still accepted and does nothing (every run reads the export).
 
 ## Setup on EC2 (once)
 
@@ -61,31 +75,31 @@ git update-index --skip-worktree .env      # git then ignores the filled-in valu
 source venv/bin/activate
 nano upc_to_run.csv                        # upc, phase, cycle, zone
 
-# 1. statuses -> s3://dhms-new-stgae/DHMS/DIC/PROD/Raw/status_changed/
-dlm-status --dry-run                       # match and report, nothing written
-dlm-status                                 # write the three tables to OUTPUT_DIR
+# 1. statuses -> s3://dhms-new-stgae/DHMS/DIC/PROD/Raw/status_changed/run_<time>/ (changes only)
+dlm-status                                 # log: logs/run_<time>/ (same name as the output folder)
 
-# 2. DB push of what dlm-status changed
-dlm-push                                   # dry run (default): every statement runs, then ROLLBACK
+# 2. check the log and the change files (logs/run_<time>/), then the DB push of that run
+dlm-push                                   # dry run (default), latest run folder: every statement runs, then ROLLBACK
 dlm-push --dry-run false                   # the same, then COMMIT
+dlm-push --run run_2026-12-11_101500       # another run folder (name in OUTPUT_DIR, or a full S3 URI / path)
 ```
 
-Other options: `dlm-status --upc-list other.csv` (another survey list), `dlm-status --fresh` (start from the DB
-export, not from the previous output).
+Other options: `dlm-status --upc-list other.csv` (another survey list), `dlm-status --dry-run` (match and report,
+nothing written to `OUTPUT_DIR`).
 
-Check in the `dlm-status` dry run: the match line per survey and table (`keys -> matched, not matched ->
+Check in the `dlm-status` log: the match line per survey and table (`keys -> matched, not matched ->
 reference(s)`), the totals at the end, and `dlm_defect_case_changes.csv` (previous status of each case that changes).
 
 ## DB push (`dlm-push`)
 
-The tables in `OUTPUT_DIR` are compared with the DB export (`S3_DB_TABLES_DIR`) to find what `dlm-status` changed;
-only that is sent.
+Reads the three files of the run folder (default: the latest `run_<time>` folder in `OUTPUT_DIR`; `--run` for
+another) and sends them; nothing else is read. A file with a row that is not `CLOSED` (e.g. a whole table) is refused.
 
 | DB table | Operation | Rows | Columns |
 |---|---|---|---|
-| `udm_defect_reference` | UPDATE, matched on `id` | `CLOSED` in the output, not `CLOSED` in the DB export | `defect_status` = `CLOSED`, `updated_at` = now() |
-| `dlm_defect_case` | UPDATE, matched on `id` | the same | `current_status` = `CLOSED`, `updated_at` = now() |
-| `dlm_status_event` | INSERT | the rows `dlm-status` added (empty `id`, `to_status` `CLOSED`) | `defect_case_id`, `from_status`, `to_status`, `action_code` (`SYSTEM_CLOSE`); every other column: DB default, else NULL |
+| `udm_defect_reference` | UPDATE, matched on `id` | the rows of `udm_defect_reference.csv` | `defect_status` = `CLOSED`, `updated_at` = now() |
+| `dlm_defect_case` | UPDATE, matched on `id` | the rows of `dlm_defect_case.csv` | `current_status` = `CLOSED`, `updated_at` = now() |
+| `dlm_status_event` | INSERT | the rows of `dlm_status_event.csv` | `defect_case_id`, `from_status`, `to_status`, `action_code` (`SYSTEM_CLOSE`); every other column: DB default, else NULL |
 
 - **One transaction:** every statement runs in one transaction. The dry run ends with ROLLBACK, the push with
   COMMIT, so the dry run also checks the DB types, constraints and foreign keys. Any error: nothing is written.
@@ -93,13 +107,13 @@ only that is sent.
 - **No double events:** a case that already has a `CLOSED` event in the DB gets no new row, so pushing again changes
   nothing.
 - **`id` of the new events:** the DB default; when the column has none, a new uuid4 is sent.
-- **Not in the DB:** an output id the DB doesn't have is reported and skipped.
+- **Not in the DB:** an id of the run the DB doesn't have is reported and skipped.
 - **Log + pushed rows:** `logs/push_<dry-run|live>_<time>/` (`push.log`, `<table>_update.csv`, `dlm_status_event_insert.csv`).
 
 ## Local test
 
 `DLM_STATUS_STORAGE=local OUTPUT_DIR=output dlm-status` reads `input_data/db_tables/` and
-`input_data/silver/Zone=…/Phase=…/Cycle=…/UPC=…/` and writes `output/` instead of S3 (`input_data/`, `output/`,
+`input_data/silver/Zone=…/Phase=…/Cycle=…/UPC=…/` and writes `output/run_<time>/` instead of S3 (`input_data/`, `output/`,
 `logs/` and `reference_files/` are not in git).
 
 The push tests use a throwaway Postgres (`pgserver`).
@@ -117,8 +131,8 @@ dlm_tables_status_updation/
 ├── reference_files/         # reference files (not read by the code)
 ├── src/dlm_status/
 │   ├── cli.py               # dlm-status command, logging
-│   ├── push.py              # dlm-push: DB push (dry run / live)
-│   ├── pipeline.py          # the run: load, match, close, save
+│   ├── push.py              # dlm-push: DB push of a run folder (dry run / live)
+│   ├── pipeline.py          # the run: load (needed columns), match, close, save the changes
 │   ├── matching.py          # silver keys -> udm_defect_reference rows
 │   ├── update.py            # set CLOSED, list the changed rows
 │   ├── silver.py            # silver keys of one survey
